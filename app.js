@@ -746,7 +746,7 @@
     const core = state.core || full;
     const cw = Math.max(1, core.x1 - core.x0);
     const ch = Math.max(1, core.y1 - core.y0);
-    const k = Math.min((W * 0.66) / cw, (H * 0.56) / ch);
+    const k = Math.min((W * 0.72) / cw, (H * 0.6) / ch);
     const crop = {
       x: Math.max(0, full.x0),
       y: Math.max(0, full.y0),
@@ -755,7 +755,7 @@
     };
     const w = Math.max(1, Math.round(crop.w * k));
     const h = Math.max(1, Math.round(crop.h * k));
-    const baseY = Math.round(H * 0.84);
+    const baseY = Math.round(H * 0.85);
     const coreCx = (core.x0 + core.x1) / 2;
     return {
       x: Math.round(W / 2 - (coreCx - crop.x) * k),
@@ -1034,7 +1034,30 @@
 
   $("pngBtn").onclick = async () => {
     if (!state.cutout) return;
-    const blob = await canvasBlob(state.cutout, "image/png");
+    const S = OUT;
+    const canvas = document.createElement("canvas");
+    canvas.width = S;
+    canvas.height = S;
+    const ctx = canvas.getContext("2d");
+    const full = state.bbox || { x0: 0, y0: 0, x1: state.cutout.width, y1: state.cutout.height };
+    const core = state.core || full;
+    const cw = Math.max(1, core.x1 - core.x0);
+    const ch = Math.max(1, core.y1 - core.y0);
+    const k = Math.min((S * 0.9) / cw, (S * 0.9) / ch);
+    const crop = {
+      x: full.x0,
+      y: full.y0,
+      w: Math.max(1, full.x1 - full.x0),
+      h: Math.max(1, full.y1 - full.y0),
+    };
+    const dx = S / 2 - ((core.x0 + core.x1) / 2 - crop.x) * k;
+    const dy = S / 2 - ((core.y0 + core.y1) / 2 - crop.y) * k;
+    ctx.drawImage(
+      state.cutout,
+      crop.x, crop.y, crop.w, crop.h,
+      dx, dy, crop.w * k, crop.h * k
+    );
+    const blob = await canvasBlob(canvas, "image/png");
     saveBlob(blob, "cutout.png");
   };
 
