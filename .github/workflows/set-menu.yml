@@ -1,0 +1,26 @@
+name: set-menu
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  set:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set bot menu button
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: |
+          curl -sS -X POST "https://api.telegram.org/bot${BOT_TOKEN}/setChatMenuButton" \
+            -H "Content-Type: application/json" \
+            -d '{"menu_button":{"type":"web_app","text":"Замена фона","web_app":{"url":"https://vegnette.github.io/zamena/"}}}'
+          echo
+      - name: Verify
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: |
+          curl -sS -X POST "https://api.telegram.org/bot${BOT_TOKEN}/getChatMenuButton" \
+            -H "Content-Type: application/json" -d '{}'
+          echo
