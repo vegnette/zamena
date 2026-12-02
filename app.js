@@ -30,10 +30,11 @@
   const tabsEl = $("tabs");
   const gridEl = $("grid");
   const shadowToggle = $("shadowToggle");
+  const relightToggle = $("relightToggle");
 
   const SIZE = 1024;
-  const MAX_SIDE = 2000;
-  const state = { bitmap: null, cutout: null, bg: "studio:0", tab: "studio", busy: false };
+  const MAX_SIDE = 1600;
+  const state = { bitmap: null, cutout: null, bbox: null, bg: "studio:0", tab: "studio", busy: false };
 
   /* ---------------- служебное ---------------- */
 
@@ -176,23 +177,18 @@
     // RMBG-1.4 отдаёт уже вероятности 0…1; сигмоиду применяем только к явным логитам.
     const needsSigmoid = min < -0.5 || max > 1.5;
 
-    const mask = document.createElement("canvas");
-    mask.width = SIZE;
-    mask.height = SIZE;
-    const mctx = mask.getContext("2d");
-    const image = mctx.createImageData(SIZE, SIZE);
-    const alpha = image.data;
+    const alpha = new Uint8ClampedArray(n);
     for (let i = 0; i < n; i++) {
       let v = logits[i];
       if (needsSigmoid) v = sigmoid(v);
-      const a = Math.max(0, Math.min(255, Math.round(v * 255)));
-      const p = i * 4;
-      alpha[p] = 255;
-      alpha[p + 1] = 255;
-      alpha[p + 2] = 255;
-      alpha[p + 3] = a;
+      alpha[i] = Math.max(0, Math.min(255, Math.round(v * 255)));
     }
-    mctx.putImageData(image, 0, 0);
+
+    // Убираем случайные пятна: оставляем только крупные объекты.
+    const bbox = cleanupMask(alpha, SIZE);
+
+    // Оценка цвета фона вокруг объекта — нужна для чистых краёв без каймы.
+    const background = estimateBackground(pixels, alpha, SIZE);
 
     // Вырезаем объект в исходном разрешении
     let width = bitmap.width;
@@ -206,13 +202,168 @@
     const canvas = document.createElement("canvas");
     canvas.width = width;
     canvas.height = height;
-    const ctx = canvas.getContext("2d");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
     ctx.drawImage(bitmap, 0, 0, width, height);
-    ctx.globalCompositeOperation = "destination-in";
-    ctx.drawImage(mask, 0, 0, width, height);
-    ctx.globalCompositeOperation = "source-over";
+    const src = ctx.getImageData(0, 0, width, height);
+
+    const tmp = document.createElement("canvas");
+    tmp.width = width;
+    tmp.height = height;
+    const tctx = tmp.getContext("2d", { willReadFrequently: true });
+
+    // Маска в полном разрешении.
+    tctx.drawImage(alphaCanvas(alpha, SIZE), 0, 0, width, height);
+    const alphaFull = tctx.getImageData(0, 0, width, height).data;
+
+    // Цвет фона в полном разрешении.
+    tctx.clearRect(0, 0, width, height);
+    tctx.drawImage(background, 0, 0, width, height);
+    const bgFull = tctx.getImageData(0, 0, width, height).data;
+
+    // Чистые края: убираем подмешанный старый фон (тёмная или светлая кайма).
+    const d = src.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const a = alphaFull[i + 3] / 255;
+      if (a <= 0.02) {
+        d[i + 3] = 0;
+        continue;
+      }
+      if (a < 0.98) {
+        const inv = 1 / Math.max(a, 0.35);
+        d[i] = clamp255((d[i] - (1 - a) * bgFull[i]) * inv);
+        d[i + 1] = clamp255((d[i + 1] - (1 - a) * bgFull[i + 1]) * inv);
+        d[i + 2] = clamp255((d[i + 2] - (1 - a) * bgFull[i + 2]) * inv);
+      }
+      d[i + 3] = Math.round(a * 255);
+    }
+    ctx.putImageData(src, 0, 0);
+
+    state.bbox = {
+      x0: (bbox.x0 / SIZE) * width,
+      y0: (bbox.y0 / SIZE) * height,
+      x1: (bbox.x1 / SIZE) * width,
+      y1: (bbox.y1 / SIZE) * height,
+    };
 
     return canvas;
+  }
+
+  function clamp255(v) {
+    return v < 0 ? 0 : v > 255 ? 255 : v;
+  }
+
+  function alphaCanvas(alpha, size) {
+    const c = document.createElement("canvas");
+    c.width = size;
+    c.height = size;
+    const x = c.getContext("2d");
+    const img = x.createImageData(size, size);
+    const d = img.data;
+    for (let i = 0; i < alpha.length; i++) {
+      const p = i * 4;
+      d[p] = 255;
+      d[p + 1] = 255;
+      d[p + 2] = 255;
+      d[p + 3] = alpha[i];
+    }
+    x.putImageData(img, 0, 0);
+    return c;
+  }
+
+  // Оставляем крупные объекты, мелкий мусор модели вырезаем.
+  function cleanupMask(alpha, size) {
+    const n = size * size;
+    const bin = new Uint8Array(n);
+    for (let i = 0; i < n; i++) bin[i] = alpha[i] > 110 ? 1 : 0;
+
+    const label = new Int32Array(n);
+    const stack = new Int32Array(n);
+    const sizes = [];
+    let count = 0;
+
+    for (let start = 0; start < n; start++) {
+      if (!bin[start] || label[start]) continue;
+      count++;
+      let sp = 0;
+      let sz = 0;
+      stack[sp++] = start;
+      label[start] = count;
+      while (sp) {
+        const i = stack[--sp];
+        sz++;
+        const x = i % size;
+        if (x > 0 && bin[i - 1] && !label[i - 1]) { label[i - 1] = count; stack[sp++] = i - 1; }
+        if (x < size - 1 && bin[i + 1] && !label[i + 1]) { label[i + 1] = count; stack[sp++] = i + 1; }
+        if (i >= size && bin[i - size] && !label[i - size]) { label[i - size] = count; stack[sp++] = i - size; }
+        if (i < n - size && bin[i + size] && !label[i + size]) { label[i + size] = count; stack[sp++] = i + size; }
+      }
+      sizes.push(sz);
+    }
+
+    let largest = 0;
+    for (let i = 0; i < sizes.length; i++) if (sizes[i] > largest) largest = sizes[i];
+    const minKeep = Math.max(200, largest * 0.03);
+
+    // Блоки 8×8 вокруг крупных объектов: всё, что далеко от них, — мусор модели.
+    const G = size >> 3;
+    const blocks = new Uint8Array(G * G);
+    for (let i = 0; i < n; i++) {
+      const id = label[i];
+      if (!id || sizes[id - 1] < minKeep) continue;
+      const x = i % size;
+      const y = (i / size) | 0;
+      blocks[(y >> 3) * G + (x >> 3)] = 1;
+    }
+
+    let x0 = size, y0 = size, x1 = 0, y1 = 0;
+    for (let i = 0; i < n; i++) {
+      const x = i % size;
+      const y = (i / size) | 0;
+      if (!blocks[(y >> 3) * G + (x >> 3)]) {
+        alpha[i] = 0;
+        continue;
+      }
+      const id = label[i];
+      if (id && sizes[id - 1] < minKeep) {
+        alpha[i] = 0;
+        continue;
+      }
+      if (alpha[i] > 40) {
+        if (x < x0) x0 = x;
+        if (y < y0) y0 = y;
+        if (x > x1) x1 = x;
+        if (y > y1) y1 = y;
+      }
+    }
+    if (x1 <= x0 || y1 <= y0) return { x0: 0, y0: 0, x1: size - 1, y1: size - 1 };
+    return { x0, y0, x1, y1 };
+  }
+
+  // Цвет фона вокруг объекта: размытие пикселей, взвешенных по (1 - alpha).
+  function estimateBackground(pixels, alpha, size) {
+    const c = document.createElement("canvas");
+    c.width = size;
+    c.height = size;
+    const x = c.getContext("2d");
+    const img = x.createImageData(size, size);
+    const d = img.data;
+    for (let i = 0, n = size * size; i < n; i++) {
+      const p = i * 4;
+      d[p] = pixels[p];
+      d[p + 1] = pixels[p + 1];
+      d[p + 2] = pixels[p + 2];
+      d[p + 3] = 255 - alpha[i];
+    }
+    x.putImageData(img, 0, 0);
+
+    const out = document.createElement("canvas");
+    out.width = size;
+    out.height = size;
+    const o = out.getContext("2d");
+    o.filter = "blur(8px)";
+    o.drawImage(c, 0, 0);
+    o.filter = "none";
+    return out;
   }
 
   /* ---------------- фоны ---------------- */
@@ -329,15 +480,225 @@
       ctx.fillRect(0, 0, W, H);
     }
 
-    // виньетка
-    const vignette = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.25, W / 2, H / 2, Math.max(W, H) * 0.75);
+  }
+
+  function paintVignette(ctx, W, H) {
+    const vignette = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.3, W / 2, H / 2, Math.max(W, H) * 0.78);
     vignette.addColorStop(0, "rgba(0,0,0,0)");
-    vignette.addColorStop(1, "rgba(0,0,0,.22)");
+    vignette.addColorStop(1, "rgba(0,0,0,.24)");
     ctx.fillStyle = vignette;
     ctx.fillRect(0, 0, W, H);
   }
 
-  function compose(bgKey, shadow) {
+  /* ---------------- свет и тени сцены ---------------- */
+
+  function rgb(c) {
+    return "rgb(" + Math.round(c[0]) + "," + Math.round(c[1]) + "," + Math.round(c[2]) + ")";
+  }
+
+  function rgba(c, a) {
+    return "rgba(" + Math.round(c[0]) + "," + Math.round(c[1]) + "," + Math.round(c[2]) + "," + a + ")";
+  }
+
+  // Разбираем готовый фон: средний цвет, блики и направление света.
+  function analyzeScene(ctx, W, H) {
+    const S = 40;
+    const tmp = document.createElement("canvas");
+    tmp.width = S;
+    tmp.height = S;
+    const t = tmp.getContext("2d", { willReadFrequently: true });
+    t.drawImage(ctx.canvas, 0, 0, S, S);
+    const d = t.getImageData(0, 0, S, S).data;
+
+    const n = S * S;
+    const lumas = new Float32Array(n);
+    const q = [0, 0, 0, 0];
+    let r = 0, g = 0, b = 0, sum = 0, maxL = 0;
+
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const i = y * S + x;
+        const p = i * 4;
+        const R = d[p], G = d[p + 1], B = d[p + 2];
+        r += R;
+        g += G;
+        b += B;
+        const l = 0.2126 * R + 0.7152 * G + 0.0722 * B;
+        lumas[i] = l;
+        sum += l;
+        if (l > maxL) maxL = l;
+        q[(x < S / 2 ? 0 : 1) + (y < S / 2 ? 0 : 2)] += l;
+      }
+    }
+
+    const mean = sum / n;
+
+    let hr = r, hg = g, hb = b, hn = n;
+    let sr = 0, sg = 0, sb = 0, sn = 0;
+    for (let i = 0; i < n; i++) {
+      if (lumas[i] > mean + (maxL - mean) * 0.5) {
+        const p = i * 4;
+        sr += d[p];
+        sg += d[p + 1];
+        sb += d[p + 2];
+        sn++;
+      }
+    }
+    if (sn > 0) {
+      hr = sr / sn;
+      hg = sg / sn;
+      hb = sb / sn;
+      hn = 1;
+    }
+
+    const left = q[0] + q[2];
+    const right = q[1] + q[3];
+    const top = q[0] + q[1];
+    const bottom = q[2] + q[3];
+
+    let lx = ((left - right) / (left + right + 1)) * 2.2;
+    let ly = ((top - bottom) / (top + bottom + 1)) * 2.2;
+    if (Math.hypot(lx, ly) < 0.18) {
+      lx = 0.35;
+      ly = 0.9;
+    }
+    const len = Math.hypot(lx, ly) || 1;
+
+    return {
+      lx: lx / len,
+      ly: ly / len,
+      tint: [r / n, g / n, b / n],
+      hi: [hr / hn, hg / hn, hb / hn],
+      lum: mean,
+    };
+  }
+
+  function silhouette(src, color) {
+    const c = document.createElement("canvas");
+    c.width = src.width;
+    c.height = src.height;
+    const x = c.getContext("2d");
+    x.drawImage(src, 0, 0);
+    x.globalCompositeOperation = "source-in";
+    x.fillStyle = color;
+    x.fillRect(0, 0, c.width, c.height);
+    return c;
+  }
+
+  // Свет на объекте: направление, оттенок и контровой свет из фона.
+  function lightSubject(src, scene) {
+    const W = src.width;
+    const H = src.height;
+    const out = document.createElement("canvas");
+    out.width = W;
+    out.height = H;
+    const o = out.getContext("2d");
+    o.drawImage(src, 0, 0);
+
+    const lx = scene.lx;
+    const ly = scene.ly;
+    const cx = W / 2;
+    const cy = H / 2;
+    const hx = cx + lx * W * 0.7;
+    const hy = cy + ly * H * 0.7;
+
+    const layer = document.createElement("canvas");
+    layer.width = W;
+    layer.height = H;
+    const l = layer.getContext("2d");
+
+    // Светотень: светлая сторона — от источника, тёмная — напротив.
+    const g = l.createLinearGradient(hx, hy, cx - lx * W * 0.7, cy - ly * H * 0.7);
+    g.addColorStop(0, "rgba(255,255,255,1)");
+    g.addColorStop(0.5, "rgba(150,150,150,1)");
+    g.addColorStop(1, "rgba(30,30,30,1)");
+    l.fillStyle = g;
+    l.fillRect(0, 0, W, H);
+    l.globalCompositeOperation = "destination-in";
+    l.drawImage(src, 0, 0);
+
+    o.globalCompositeOperation = "soft-light";
+    o.globalAlpha = 0.6;
+    o.drawImage(layer, 0, 0);
+    o.globalAlpha = 1;
+
+    // Цветовая температура сцены.
+    l.globalCompositeOperation = "source-over";
+    l.globalAlpha = 1;
+    l.clearRect(0, 0, W, H);
+    l.fillStyle = rgb(scene.tint);
+    l.fillRect(0, 0, W, H);
+    l.globalCompositeOperation = "destination-in";
+    l.drawImage(src, 0, 0);
+
+    o.globalCompositeOperation = "soft-light";
+    o.globalAlpha = 0.2;
+    o.drawImage(layer, 0, 0);
+    o.globalAlpha = 1;
+
+    // Контровой свет по краю со стороны источника.
+    l.globalCompositeOperation = "source-over";
+    l.clearRect(0, 0, W, H);
+    const rim = l.createLinearGradient(hx, hy, hx - lx * W * 0.45, hy - ly * H * 0.45);
+    rim.addColorStop(0, rgba(scene.hi, 0.75));
+    rim.addColorStop(0.45, rgba(scene.hi, 0));
+    rim.addColorStop(1, rgba(scene.hi, 0));
+    l.fillStyle = rim;
+    l.fillRect(0, 0, W, H);
+    l.globalCompositeOperation = "destination-in";
+    l.drawImage(src, 0, 0);
+
+    o.globalCompositeOperation = "screen";
+    o.globalAlpha = 0.28;
+    o.drawImage(layer, 0, 0);
+
+    o.globalAlpha = 1;
+    o.globalCompositeOperation = "source-over";
+    return out;
+  }
+
+  // Тени: мягкая направленная + контактная у основания.
+  function drawShadows(ctx, scene, W, H) {
+    const bb = state.bbox;
+    if (!bb) return;
+    const baseY = bb.y1;
+
+    const dark = "rgb(" +
+      Math.round(scene.tint[0] * 0.22) + "," +
+      Math.round(scene.tint[1] * 0.22) + "," +
+      Math.round(scene.tint[2] * 0.22) + ")";
+    const sil = silhouette(state.cutout, dark);
+
+    const cast = document.createElement("canvas");
+    cast.width = W;
+    cast.height = H;
+    const cc = cast.getContext("2d");
+    cc.filter = "blur(" + Math.max(10, W * 0.02) + "px)";
+    cc.globalAlpha = 0.32;
+    cc.drawImage(sil, scene.lx * W * 0.03, H * 0.012 + Math.max(0, scene.ly) * H * 0.015);
+    ctx.drawImage(cast, 0, 0);
+
+    const contact = document.createElement("canvas");
+    contact.width = W;
+    contact.height = H;
+    const kc = contact.getContext("2d");
+    kc.filter = "blur(" + Math.max(5, W * 0.008) + "px)";
+    kc.drawImage(sil, 0, 0);
+    kc.globalCompositeOperation = "destination-in";
+    const fade = kc.createLinearGradient(0, baseY - H * 0.5, 0, baseY + H * 0.02);
+    fade.addColorStop(0, "rgba(0,0,0,0)");
+    fade.addColorStop(0.55, "rgba(0,0,0,.55)");
+    fade.addColorStop(1, "rgba(0,0,0,1)");
+    kc.fillStyle = fade;
+    kc.fillRect(0, 0, W, H);
+
+    ctx.save();
+    ctx.globalAlpha = 0.45;
+    ctx.drawImage(contact, 0, 0);
+    ctx.restore();
+  }
+
+  function compose(bgKey, shadow, relight) {
     const W = state.cutout.width;
     const H = state.cutout.height;
     const canvas = document.createElement("canvas");
@@ -345,17 +706,29 @@
     canvas.height = H;
     const ctx = canvas.getContext("2d");
 
+    const category = String(bgKey).split(":")[0];
+    const photo = category === "blur";
+
     paintBackground(ctx, bgKey, W, H);
 
-    if (shadow) {
+    const scene = photo ? null : analyzeScene(ctx, W, H);
+
+    if (shadow && !photo) drawShadows(ctx, scene, W, H);
+
+    const subject = relight && !photo ? lightSubject(state.cutout, scene) : state.cutout;
+
+    if (shadow && photo) {
       ctx.save();
-      ctx.shadowColor = "rgba(0,0,0,.4)";
-      ctx.shadowBlur = Math.max(8, W * 0.03);
-      ctx.shadowOffsetY = Math.max(3, H * 0.012);
-      ctx.drawImage(state.cutout, 0, 0);
+      ctx.shadowColor = "rgba(0,0,0,.35)";
+      ctx.shadowBlur = Math.max(10, W * 0.02);
+      ctx.shadowOffsetY = Math.max(3, H * 0.008);
+      ctx.drawImage(subject, 0, 0);
       ctx.restore();
     }
-    ctx.drawImage(state.cutout, 0, 0);
+    ctx.drawImage(subject, 0, 0);
+
+    if (!photo && category !== "checker") paintVignette(ctx, W, H);
+
     return canvas;
   }
 
@@ -442,7 +815,7 @@
     loading(true, "Накладываю фон…", "Почти готово");
     await new Promise((r) => setTimeout(r, 30));
     try {
-      const canvas = compose(key, shadowToggle.checked);
+      const canvas = compose(key, shadowToggle.checked, relightToggle.checked);
       resultImg.src = canvas.toDataURL("image/jpeg", 0.93);
       state.resultCanvas = canvas;
       loading(false);
@@ -497,6 +870,10 @@
   });
 
   shadowToggle.addEventListener("change", () => {
+    if (state.cutout && state.bg) pick(state.bg);
+  });
+
+  relightToggle.addEventListener("change", () => {
     if (state.cutout && state.bg) pick(state.bg);
   });
 
@@ -561,6 +938,7 @@
   function reset() {
     state.bitmap = null;
     state.cutout = null;
+    state.bbox = null;
     state.customBg = null;
     state.resultCanvas = null;
     previewImg.src = "";

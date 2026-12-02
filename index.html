@@ -33,7 +33,7 @@
 
       <ul class="tips">
         <li><b>Портреты</b> — фон «Размытие» или «Студия»</li>
-        <li><b>Товары</b> — белый или светло-серый фон</li>
+        <li><b>Товары</b> — светлый фон, тени и свет подстроятся сами</li>
         <li>Фото никуда не отправляется: всё считается на телефоне</li>
       </ul>
     </section>
@@ -50,6 +50,11 @@
       <label class="row shadowRow">
         <span>Тень под объектом</span>
         <input type="checkbox" id="shadowToggle" checked>
+        <span class="switch"></span>
+      </label>
+      <label class="row shadowRow">
+        <span>Подогнать свет под фон</span>
+        <input type="checkbox" id="relightToggle" checked>
         <span class="switch"></span>
       </label>
       <input id="customBgInput" type="file" accept="image/*" hidden>
