@@ -24,6 +24,11 @@
 
   <main>
     <section id="stepUpload" class="step">
+      <div class="modelStatus" id="modelStatus" hidden>
+        <span class="modelStatusText" id="modelStatusText">Загружаю нейросеть</span>
+        <span class="modelBar"><i id="modelBarFill"></i></span>
+      </div>
+
       <label class="drop" for="fileInput">
         <div class="drop-icon">📷</div>
         <div class="drop-title">Выбери фото</div>

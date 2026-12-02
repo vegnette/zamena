@@ -363,3 +363,33 @@ button { font: inherit; cursor: pointer; border: none; color: inherit; }
   font-size: 12px;
   color: #5f6b80;
 }
+
+/* ---------- статус загрузки нейросети ---------- */
+.modelStatus {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+  padding: 12px 16px;
+  border-radius: 16px;
+  background: rgba(34, 211, 238, .08);
+  border: 1px solid rgba(34, 211, 238, .22);
+  font-size: 13px;
+  color: #9fe9f5;
+}
+.modelStatusText { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.modelBar {
+  flex: 0 0 96px;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .1);
+  overflow: hidden;
+}
+.modelBar i {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #4a8cff, #22d3ee);
+  transition: width .2s ease;
+}

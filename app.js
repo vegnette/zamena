@@ -31,10 +31,24 @@
   const gridEl = $("grid");
   const shadowToggle = $("shadowToggle");
   const relightToggle = $("relightToggle");
+  const modelStatus = $("modelStatus");
+  const modelStatusText = $("modelStatusText");
+  const modelBarFill = $("modelBarFill");
+  let modelReady = false;
 
   const SIZE = 1024;
   const MAX_SIDE = 1600;
-  const state = { bitmap: null, cutout: null, bbox: null, bg: "studio:0", tab: "studio", busy: false };
+  const OUT = 1600;
+  const BG_URL = "assets/bg.jpg";
+  const state = { bitmap: null, cutout: null, bbox: null, bg: "photo:0", tab: "photo", busy: false };
+
+  const bgPhoto = new Image();
+  let bgReady = false;
+  bgPhoto.onload = () => {
+    bgReady = true;
+    if (state.tab === "photo") renderGrid();
+  };
+  bgPhoto.src = BG_URL;
 
   /* ---------------- служебное ---------------- */
 
@@ -67,6 +81,12 @@
     if (part !== null) barFill.style.width = Math.round(part * 100) + "%";
   }
 
+  function status(on, text, part) {
+    modelStatus.hidden = !on;
+    if (text) modelStatusText.textContent = text;
+    if (part !== undefined) modelBarFill.style.width = Math.round(part * 100) + "%";
+  }
+
   function show(step) {
     stepUpload.hidden = step !== "upload";
     stepEditor.hidden = step !== "editor";
@@ -82,15 +102,40 @@
     mjs: ORT_BASE + "ort-wasm-simd-threaded.mjs",
     wasm: ORT_BASE + "ort-wasm-simd-threaded.wasm",
   };
-  ort.env.wasm.numThreads = 1;
+  // Многопоточность включается, только если браузер разрешил изоляцию
+  // (заголовки COOP/COEP ставит service worker). Иначе — один поток.
+  const THREADS = self.crossOriginIsolated
+    ? Math.min(4, Math.max(1, navigator.hardwareConcurrency || 1))
+    : 1;
+  ort.env.wasm.numThreads = THREADS;
   ort.env.wasm.simd = true;
 
+  const MODEL_URL = "models/rmbg/model.onnx";
+  const MODEL_BYTES = 44403226;
+  const CACHE_NAME = "zamena-v1";
   let sessionPromise = null;
+
+  // Если service worker ещё не управляет страницей, кладём модель в кэш сами:
+  // тогда повторный запуск не качает 31 МБ заново.
+  async function rememberModel(buffer) {
+    try {
+      if (!("caches" in window)) return;
+      const key = new Request(new URL(MODEL_URL, location.href).href);
+      const cache = await caches.open(CACHE_NAME);
+      if (!(await cache.match(key))) {
+        await cache.put(
+          key,
+          new Response(new Blob([buffer]), {
+            headers: { "Content-Type": "application/octet-stream" },
+          })
+        );
+      }
+    } catch (e) {}
+  }
 
   async function fetchWithProgress(url, onProgress) {
     const response = await fetch(url);
     if (!response.ok) throw new Error("Не удалось загрузить модель");
-    const total = Number(response.headers.get("content-length")) || 44403226;
     if (!response.body || !response.body.getReader) return response.arrayBuffer();
 
     const reader = response.body.getReader();
@@ -101,7 +146,7 @@
       if (done) break;
       chunks.push(value);
       received += value.length;
-      onProgress(Math.min(1, received / total));
+      onProgress(Math.min(1, received / MODEL_BYTES));
     }
     const out = new Uint8Array(received);
     let offset = 0;
@@ -115,18 +160,27 @@
   async function loadModel() {
     if (!sessionPromise) {
       sessionPromise = (async () => {
-        loading(true, "Загружаю нейросеть…", "44 МБ · только первый раз");
-        const buffer = await fetchWithProgress("models/rmbg/model.onnx", setBar);
+        status(true, "Загружаю нейросеть", 0);
+        const buffer = await fetchWithProgress(MODEL_URL, (part) => {
+          setBar(part);
+          status(true, "Загружаю нейросеть", part);
+        });
         setBar(1);
-        overlayText.textContent = "Готовлю модель…";
+        status(true, "Готовлю нейросеть к работе", 1);
+        if (!overlay.hidden) overlayText.textContent = "Готовлю модель…";
         const session = await ort.InferenceSession.create(new Uint8Array(buffer), {
           executionProviders: ["wasm"],
           graphOptimizationLevel: "all",
         });
+        modelReady = true;
         setBar(null);
+        status(false);
+        rememberModel(buffer);
         return session;
       })().catch((error) => {
         sessionPromise = null;
+        setBar(null);
+        status(false);
         throw error;
       });
     }
@@ -140,7 +194,13 @@
   }
 
   async function cutout(bitmap) {
+    if (!modelReady) {
+      loading(true, "Загружаю нейросеть…", "Первый запуск · ~31 МБ");
+    } else {
+      loading(true, "Убираю фон…", "1–2 секунды");
+    }
     const session = await loadModel();
+    if (!modelReady) loading(true, "Убираю фон…", THREADS > 1 ? "быстрый режим" : "несколько секунд");
 
     const input = document.createElement("canvas");
     input.width = SIZE;
@@ -157,8 +217,6 @@
       data[n + i] = pixels[p + 1] / 255 - 0.5;
       data[2 * n + i] = pixels[p + 2] / 255 - 0.5;
     }
-
-    loading(true, "Убираю фон…", "1–2 секунды");
     const tensor = new ort.Tensor("float32", data, [1, 3, SIZE, SIZE]);
     const feeds = {};
     feeds[session.inputNames[0]] = tensor;
@@ -244,6 +302,12 @@
       x1: (bbox.x1 / SIZE) * width,
       y1: (bbox.y1 / SIZE) * height,
     };
+    state.core = {
+      x0: (bbox.cx0 / SIZE) * width,
+      y0: (bbox.cy0 / SIZE) * height,
+      x1: (bbox.cx1 / SIZE) * width,
+      y1: (bbox.cy1 / SIZE) * height,
+    };
 
     return canvas;
   }
@@ -316,6 +380,7 @@
     }
 
     let x0 = size, y0 = size, x1 = 0, y1 = 0;
+    let cx0 = size, cy0 = size, cx1 = 0, cy1 = 0;
     for (let i = 0; i < n; i++) {
       const x = i % size;
       const y = (i / size) | 0;
@@ -334,9 +399,16 @@
         if (x > x1) x1 = x;
         if (y > y1) y1 = y;
       }
+      if (alpha[i] > 160) {
+        if (x < cx0) cx0 = x;
+        if (y < cy0) cy0 = y;
+        if (x > cx1) cx1 = x;
+        if (y > cy1) cy1 = y;
+      }
     }
-    if (x1 <= x0 || y1 <= y0) return { x0: 0, y0: 0, x1: size - 1, y1: size - 1 };
-    return { x0, y0, x1, y1 };
+    if (x1 <= x0 || y1 <= y0) return { x0: 0, y0: 0, x1: size - 1, y1: size - 1, cx0: 0, cy0: 0, cx1: size - 1, cy1: size - 1 };
+    if (cx1 <= cx0 || cy1 <= cy0) return { x0, y0, x1, y1, cx0: x0, cy0: y0, cx1: x1, cy1: y1 };
+    return { x0, y0, x1, y1, cx0, cy0, cx1, cy1 };
   }
 
   // Цвет фона вокруг объекта: размытие пикселей, взвешенных по (1 - alpha).
@@ -416,6 +488,16 @@
   function paintBackground(ctx, key, W, H) {
     const [category, indexRaw] = String(key).split(":");
     const index = Number(indexRaw) || 0;
+
+    if (category === "photo") {
+      if (bgReady) {
+        coverDraw(ctx, bgPhoto, W, H, 1);
+      } else {
+        ctx.fillStyle = "#6fd2c0";
+        ctx.fillRect(0, 0, W, H);
+      }
+      return;
+    }
 
     if (category === "checker") {
       const cell = Math.max(12, Math.round(W / 28));
@@ -562,6 +644,7 @@
       lx = 0.35;
       ly = 0.9;
     }
+    if (ly < 0.3) ly = 0.3;
     const len = Math.hypot(lx, ly) || 1;
 
     return {
@@ -657,77 +740,105 @@
     return out;
   }
 
-  // Тени: мягкая направленная + контактная у основания.
-  function drawShadows(ctx, scene, W, H) {
-    const bb = state.bbox;
-    if (!bb) return;
-    const baseY = bb.y1;
+  // Куда поставить товар: по центру, на «пол», с полями.
+  function layoutSubject(W, H) {
+    const full = state.bbox || { x0: 0, y0: 0, x1: state.cutout.width, y1: state.cutout.height };
+    const core = state.core || full;
+    const cw = Math.max(1, core.x1 - core.x0);
+    const ch = Math.max(1, core.y1 - core.y0);
+    const k = Math.min((W * 0.66) / cw, (H * 0.56) / ch);
+    const crop = {
+      x: Math.max(0, full.x0),
+      y: Math.max(0, full.y0),
+      w: Math.max(1, full.x1 - full.x0),
+      h: Math.max(1, full.y1 - full.y0),
+    };
+    const w = Math.max(1, Math.round(crop.w * k));
+    const h = Math.max(1, Math.round(crop.h * k));
+    const baseY = Math.round(H * 0.84);
+    const coreCx = (core.x0 + core.x1) / 2;
+    return {
+      x: Math.round(W / 2 - (coreCx - crop.x) * k),
+      y: Math.round(baseY - (core.y1 - crop.y) * k),
+      w,
+      h,
+      baseY,
+      crop,
+    };
+  }
 
+  function cropSubject(place) {
+    const c = document.createElement("canvas");
+    c.width = place.w;
+    c.height = place.h;
+    c.getContext("2d").drawImage(
+      state.cutout,
+      place.crop.x, place.crop.y, place.crop.w, place.crop.h,
+      0, 0, place.w, place.h
+    );
+    return c;
+  }
+
+  // Тень на «полу»: контактное пятно + мягкая направленная тень.
+  function drawGroundShadow(ctx, scene, place, subject, W, H) {
+    const cx = place.x + place.w / 2;
+    const base = place.baseY;
     const dark = "rgb(" +
-      Math.round(scene.tint[0] * 0.22) + "," +
-      Math.round(scene.tint[1] * 0.22) + "," +
-      Math.round(scene.tint[2] * 0.22) + ")";
-    const sil = silhouette(state.cutout, dark);
+      Math.round(scene.tint[0] * 0.18) + "," +
+      Math.round(scene.tint[1] * 0.18) + "," +
+      Math.round(scene.tint[2] * 0.18) + ")";
 
-    const cast = document.createElement("canvas");
-    cast.width = W;
-    cast.height = H;
-    const cc = cast.getContext("2d");
-    cc.filter = "blur(" + Math.max(10, W * 0.02) + "px)";
-    cc.globalAlpha = 0.32;
-    cc.drawImage(sil, scene.lx * W * 0.03, H * 0.012 + Math.max(0, scene.ly) * H * 0.015);
-    ctx.drawImage(cast, 0, 0);
-
-    const contact = document.createElement("canvas");
-    contact.width = W;
-    contact.height = H;
-    const kc = contact.getContext("2d");
-    kc.filter = "blur(" + Math.max(5, W * 0.008) + "px)";
-    kc.drawImage(sil, 0, 0);
-    kc.globalCompositeOperation = "destination-in";
-    const fade = kc.createLinearGradient(0, baseY - H * 0.5, 0, baseY + H * 0.02);
-    fade.addColorStop(0, "rgba(0,0,0,0)");
-    fade.addColorStop(0.55, "rgba(0,0,0,.55)");
-    fade.addColorStop(1, "rgba(0,0,0,1)");
-    kc.fillStyle = fade;
-    kc.fillRect(0, 0, W, H);
-
+    // Контактное пятно под товаром.
+    const rx = Math.max(24, place.w * 0.5);
+    const ry = Math.max(10, Math.min(place.h * 0.055, rx * 0.3));
+    const c0 = Math.round(scene.tint[0] * 0.16) + "," + Math.round(scene.tint[1] * 0.16) + "," + Math.round(scene.tint[2] * 0.16);
     ctx.save();
-    ctx.globalAlpha = 0.45;
-    ctx.drawImage(contact, 0, 0);
+    ctx.translate(cx, base - place.h * 0.01);
+    ctx.scale(1, ry / rx);
+    const g = ctx.createRadialGradient(0, 0, rx * 0.05, 0, 0, rx);
+    g.addColorStop(0, "rgba(" + c0 + ",0.45)");
+    g.addColorStop(0.5, "rgba(" + c0 + ",0.22)");
+    g.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(0, 0, rx, 0, Math.PI * 2);
+    ctx.fill();
     ctx.restore();
+
+    // Направленная тень: силуэт, «положенный» на пол вправо от света.
+    const sil = silhouette(subject, dark);
+    const sh = document.createElement("canvas");
+    sh.width = W;
+    sh.height = H;
+    const s = sh.getContext("2d");
+    s.filter = "blur(" + Math.max(14, W * 0.022) + "px)";
+    s.globalAlpha = 0.3;
+    s.translate(cx + place.w * 0.06, base + place.h * 0.005);
+    s.transform(1, 0, -0.45, -0.22, 0, 0);
+    s.drawImage(sil, -place.w / 2, -place.h);
+    ctx.drawImage(sh, 0, 0);
   }
 
   function compose(bgKey, shadow, relight) {
-    const W = state.cutout.width;
-    const H = state.cutout.height;
+    const W = OUT;
+    const H = OUT;
     const canvas = document.createElement("canvas");
     canvas.width = W;
     canvas.height = H;
     const ctx = canvas.getContext("2d");
 
-    const category = String(bgKey).split(":")[0];
-    const photo = category === "blur";
-
     paintBackground(ctx, bgKey, W, H);
 
-    const scene = photo ? null : analyzeScene(ctx, W, H);
+    const scene = analyzeScene(ctx, W, H);
+    const place = layoutSubject(W, H);
+    const subject = cropSubject(place);
 
-    if (shadow && !photo) drawShadows(ctx, scene, W, H);
+    if (shadow) drawGroundShadow(ctx, scene, place, subject, W, H);
 
-    const subject = relight && !photo ? lightSubject(state.cutout, scene) : state.cutout;
+    const lit = relight ? lightSubject(subject, scene) : subject;
+    ctx.drawImage(lit, place.x, place.y);
 
-    if (shadow && photo) {
-      ctx.save();
-      ctx.shadowColor = "rgba(0,0,0,.35)";
-      ctx.shadowBlur = Math.max(10, W * 0.02);
-      ctx.shadowOffsetY = Math.max(3, H * 0.008);
-      ctx.drawImage(subject, 0, 0);
-      ctx.restore();
-    }
-    ctx.drawImage(subject, 0, 0);
-
-    if (!photo && category !== "checker") paintVignette(ctx, W, H);
+    paintVignette(ctx, W, H);
 
     return canvas;
   }
@@ -735,14 +846,19 @@
   /* ---------------- интерфейс каталога ---------------- */
 
   const CATS = [
+    ["photo", "✨ Фон"],
     ["studio", "🎨 Студия"],
     ["gradient", "🌈 Градиенты"],
     ["color", "🎯 Цвета"],
-    ["blur", "🌫 Размытие"],
     ["custom", "🖼 Свой"],
   ];
 
-  const ITEMS = { studio: STUDIO, gradient: GRADIENTS, color: COLORS, blur: BLUR };
+  const ITEMS = {
+    photo: [{ title: "Мятная студия" }],
+    studio: STUDIO,
+    gradient: GRADIENTS,
+    color: COLORS,
+  };
 
   function buildTabs() {
     tabsEl.innerHTML = "";
@@ -815,8 +931,11 @@
     loading(true, "Накладываю фон…", "Почти готово");
     await new Promise((r) => setTimeout(r, 30));
     try {
+      if (!bgReady) {
+        try { await bgPhoto.decode(); } catch (e) {}
+      }
       const canvas = compose(key, shadowToggle.checked, relightToggle.checked);
-      resultImg.src = canvas.toDataURL("image/jpeg", 0.93);
+      resultImg.src = canvas.toDataURL("image/jpeg", 0.95);
       state.resultCanvas = canvas;
       loading(false);
       show("result");
@@ -939,6 +1058,7 @@
     state.bitmap = null;
     state.cutout = null;
     state.bbox = null;
+    state.core = null;
     state.customBg = null;
     state.resultCanvas = null;
     previewImg.src = "";
@@ -957,7 +1077,7 @@
     });
   }
 
-  // Тёплая загрузка модели, когда экран простаивает
+  // Модель качается в фоне сразу, экран при этом остаётся рабочим.
   function preload() {
     loadModel().catch(() => {
       setBar(null);
@@ -965,9 +1085,5 @@
       toast("Не удалось загрузить нейросеть. Проверь интернет и обнови страницу.");
     });
   }
-  if ("requestIdleCallback" in window) {
-    requestIdleCallback(preload, { timeout: 4000 });
-  } else {
-    setTimeout(preload, 2500);
-  }
+  setTimeout(preload, 200);
 })();

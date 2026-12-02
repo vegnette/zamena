@@ -1,8 +1,16 @@
-/* Кэш модели и рантайма: первый запуск качает ~55 МБ, дальше — мгновенно и офлайн. */
+/* Тяжёлые файлы модели кэшируются один раз: дальше приложение работает офлайн за секунды.
+   Заголовки COOP/COEP нужны, чтобы включить многопоточность WebAssembly (ускоряет обработку). */
 const CACHE = "zamena-v1";
 const HEAVY = /\.(onnx|wasm|mjs)$/;
 
-self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("install", (event) => {
+  event.waitUntil(
+    caches
+      .open(CACHE)
+      .then((cache) => cache.add("assets/bg.jpg").catch(() => {}))
+      .then(() => self.skipWaiting())
+  );
+});
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
@@ -13,6 +21,23 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+// Возвращаем ответ как есть, но с заголовками изоляции.
+// Тело в SW уже распаковано, поэтому content-encoding/content-length убираем.
+function isolated(response) {
+  if (!response || response.status === 0 || response.type === "opaque") return response;
+  const headers = new Headers(response.headers);
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+  headers.set("Cross-Origin-Opener-Policy", "same-origin");
+  headers.set("Cross-Origin-Embedder-Policy", "credentialless");
+  headers.set("Cross-Origin-Resource-Policy", "same-origin");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 self.addEventListener("fetch", (event) => {
   const request = event.request;
   if (request.method !== "GET" || new URL(request.url).origin !== location.origin) return;
@@ -20,24 +45,24 @@ self.addEventListener("fetch", (event) => {
   const heavy = HEAVY.test(new URL(request.url).pathname);
 
   if (heavy) {
-    // Модель и wasm не меняются: сначала кэш.
+    // Модель и wasm не меняются: отдаём из кэша сразу.
     event.respondWith(
       caches.match(request).then(
         (hit) =>
-          hit ||
+          (hit && isolated(hit)) ||
           fetch(request).then((response) => {
             if (response.ok) {
               const copy = response.clone();
               caches.open(CACHE).then((cache) => cache.put(request, copy));
             }
-            return response;
+            return isolated(response);
           })
       )
     );
     return;
   }
 
-  // Страница и скрипты: сначала сеть, при офлайне — кэш.
+  // Остальное: свежая версия из сети, при обрыве — из кэша.
   event.respondWith(
     fetch(request)
       .then((response) => {
@@ -45,8 +70,8 @@ self.addEventListener("fetch", (event) => {
           const copy = response.clone();
           caches.open(CACHE).then((cache) => cache.put(request, copy));
         }
-        return response;
+        return isolated(response);
       })
-      .catch(() => caches.match(request))
+      .catch(async () => isolated(await caches.match(request)))
   );
 });
