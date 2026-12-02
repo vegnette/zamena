@@ -572,6 +572,13 @@
   buildTabs();
   renderGrid();
 
+  // Кэш модели: после первого запуска приложение работает офлайн.
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("sw.js").catch(() => {});
+    });
+  }
+
   // Тёплая загрузка модели, когда экран простаивает
   function preload() {
     loadModel().catch(() => {
